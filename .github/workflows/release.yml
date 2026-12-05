@@ -33,6 +33,9 @@ jobs:
 
       - name: Android SDK einrichten
         uses: android-actions/setup-android@v3
+        with:
+          # Standard 'tools platform-tools' schlägt fehl (Paket 'tools' existiert nicht mehr)
+          packages: ''
 
       - name: Android-Plattform und Build-Tools installieren
         run: sdkmanager "platforms;android-30" "build-tools;30.0.3"
