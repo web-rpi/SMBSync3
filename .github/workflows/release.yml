@@ -1,0 +1,108 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag (z. B. v1.0.1). Wird angelegt, falls nicht vorhanden."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # sdkmanager benötigt JDK 17+, der Build (AGP 4.2.0 / Gradle 6.7.1) dagegen JDK 11.
+      # Deshalb: erst JDK 17 für die SDK-Einrichtung, danach JDK 11 für den Build.
+      - name: JDK 17 für sdkmanager einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK einrichten
+        uses: android-actions/setup-android@v3
+
+      - name: Android-Plattform und Build-Tools installieren
+        run: sdkmanager "platforms;android-30" "build-tools;30.0.3"
+
+      - name: JDK 11 für den Build einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+
+      - name: Gradle-Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Release-APK bauen
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: APK finden
+        id: apk
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Gefunden: $APK"
+          echo "unsigned=$APK" >> "$GITHUB_OUTPUT"
+
+      # Signierung: Secrets verwenden, sonst temporären Keystore erzeugen (nur für Testbuilds!)
+      - name: Keystore vorbereiten
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KS_PASS=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KS_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASS=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Keine Signier-Secrets gesetzt - APK wird mit einem temporären Schlüssel signiert (nicht für Updates geeignet)."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass temp1234 \
+              -alias temp -keypass temp1234 -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=SMBSync3 CI"
+            echo "KS_PASS=temp1234" >> "$GITHUB_ENV"
+            echo "KS_ALIAS=temp" >> "$GITHUB_ENV"
+            echo "KEY_PASS=temp1234" >> "$GITHUB_ENV"
+          fi
+          echo "KS_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: APK zipalignen und signieren
+        run: |
+          BT="$ANDROID_HOME/build-tools/30.0.3"
+          OUT="SMBSync3-${TAG}.apk"
+          "$BT/zipalign" -p -f 4 "${{ steps.apk.outputs.unsigned }}" aligned.apk
+          "$BT/apksigner" sign --ks "$KS_FILE" --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KS_ALIAS" --key-pass "pass:$KEY_PASS" \
+            --out "$OUT" aligned.apk
+          "$BT/apksigner" verify --verbose "$OUT"
+          echo "APK_FILE=$OUT" >> "$GITHUB_ENV"
+
+      - name: GitHub Release veröffentlichen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: SMBSync3 ${{ env.TAG }}
+          generate_release_notes: true
+          files: ${{ env.APK_FILE }}
